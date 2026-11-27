@@ -7,6 +7,7 @@
 header('Content-Type: application/json; charset=utf-8');
 
 require_once __DIR__ . '/config/db.php';
+require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/mailer.php';
 
 // Auto-create orders table or add customer_email if not exists
@@ -40,6 +41,24 @@ try {
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     echo json_encode(['success' => false, 'message' => 'POST request required']);
+    exit;
+}
+
+// CSRF Protection for order placement
+$csrfToken = $_POST['csrf_token'] ?? ($_COOKIE['csrf_token_order'] ?? '');
+if (empty($csrfToken)) {
+    echo json_encode(['success' => false, 'message' => 'CSRF token missing. Please refresh the page and try again.']);
+    exit;
+}
+
+// Generate a temporary token if not in session
+if (!isset($_SESSION['csrf_token_order'])) {
+    $_SESSION['csrf_token_order'] = bin2hex(random_bytes(32));
+    setcookie('csrf_token_order', $_SESSION['csrf_token_order'], time() + (86400 * 7), '/');
+}
+
+if (!hash_equals($_SESSION['csrf_token_order'], $csrfToken)) {
+    echo json_encode(['success' => false, 'message' => 'Invalid or expired CSRF token. Please refresh the page and try again.']);
     exit;
 }
 

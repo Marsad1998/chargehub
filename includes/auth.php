@@ -8,14 +8,33 @@ if (session_status() === PHP_SESSION_NONE) {
     // Secure session cookies across entire domain and all paths
     ini_set('session.cookie_httponly', '1');
     ini_set('session.use_only_cookies', '1');
+    ini_set('session.cookie_secure', isset($_SERVER['HTTPS']) ? '1' : '0');
+    ini_set('session.cookie_samesite', 'Lax');
+
     if (!headers_sent()) {
         session_set_cookie_params([
             'path' => '/',
             'httponly' => true,
+            'secure' => isset($_SERVER['HTTPS']),
             'samesite' => 'Lax'
         ]);
     }
     session_start();
+
+    // Regenerate session ID periodically to prevent session fixation
+    if (!isset($_SESSION['_created'])) {
+        $_SESSION['_created'] = time();
+    } elseif (time() - $_SESSION['_created'] > 1800) { // Regenerate every 30 minutes
+        session_regenerate_id(true);
+        $_SESSION['_created'] = time();
+    }
+
+    // Session timeout: destroy if inactive for 30 minutes
+    if (isset($_SESSION['last_activity']) && (time() - $_SESSION['last_activity'] > 1800)) {
+        session_destroy();
+        session_start();
+    }
+    $_SESSION['last_activity'] = time();
 }
 
 /**
@@ -23,6 +42,36 @@ if (session_status() === PHP_SESSION_NONE) {
  */
 function e($value) {
     return htmlspecialchars((string)($value ?? ''), ENT_QUOTES, 'UTF-8');
+}
+
+/**
+ * Sanitize input data to prevent injection attacks
+ * @param string $input Input string to sanitize
+ * @param string $type Type of sanitization ('email', 'phone', 'text', 'all')
+ * @return string Sanitized string
+ */
+function sanitize_input($input, $type = 'all') {
+    $input = trim($input);
+
+    if ($type === 'email' || $type === 'all') {
+        // Remove anything that's not a valid email character
+        $input = preg_replace('/[^a-zA-Z0-9._+-]+@/', '@', $input);
+        $input = preg_replace('/[^a-zA-Z0-9@._+-]/', '', $input);
+    }
+
+    if ($type === 'phone' || $type === 'all') {
+        // Remove all non-digit characters except leading +
+        $input = preg_replace('/[^0-9+]/', '', $input);
+    }
+
+    if ($type === 'text' || $type === 'all') {
+        // Limit length to prevent database issues
+        $input = substr($input, 0, 500);
+        // Remove potential SQL injection characters (last resort defense)
+        $input = str_replace(["'", '"', ";", "--", "/*", "*/"], '', $input);
+    }
+
+    return $input;
 }
 
 /**
@@ -46,10 +95,49 @@ function is_admin_logged_in() {
 }
 
 /**
+ * Logs failed login attempts for rate limiting
+ */
+function log_failed_login($username) {
+    if (!isset($_SESSION['failed_logins'])) {
+        $_SESSION['failed_logins'] = [];
+    }
+
+    $now = time();
+    // Clean old attempts (older than 15 minutes)
+    $_SESSION['failed_logins'] = array_filter($_SESSION['failed_logins'], function($attempt) use ($now) {
+        return $now - $attempt['timestamp'] < 900;
+    });
+
+    $_SESSION['failed_logins'][] = [
+        'username' => $username,
+        'timestamp' => $now,
+        'ip' => $_SERVER['REMOTE_ADDR'] ?? 'unknown'
+    ];
+}
+
+/**
+ * Checks if login is rate limited
+ */
+function is_login_rate_limited() {
+    if (!isset($_SESSION['failed_logins'])) {
+        return false;
+    }
+
+    $now = time();
+    $recent_failures = array_filter($_SESSION['failed_logins'], function($attempt) use ($now) {
+        return $now - $attempt['timestamp'] < 900; // Last 15 minutes
+    });
+
+    return count($recent_failures) >= 5; // Max 5 attempts per 15 minutes
+}
+
+/**
  * Requires admin login or redirects to login page
  */
 function require_admin_login() {
     if (!is_admin_logged_in()) {
+        // Store intended destination for post-login redirect
+        $_SESSION['redirect_after_login'] = $_SERVER['REQUEST_URI'] ?? '/admin/';
         header('Location: login.php');
         exit;
     }
@@ -108,34 +196,54 @@ function handle_image_upload($file, $target_dir, $prefix = 'img_') {
         return ['success' => false, 'error' => 'File exceeds 12MB limit'];
     }
 
-    // Allowed extensions
-    $ext = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
+    // Secure filename - prevent double extensions and path traversal
+    $originalName = basename($file['name']); // Strip any directory components
+    $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+
+    // Validate extension against whitelist
     $allowed_exts = ['jpg', 'jpeg', 'png', 'webp', 'svg'];
     if (!in_array($ext, $allowed_exts)) {
         return ['success' => false, 'error' => 'Invalid file extension. Only JPG, PNG, WebP, and SVG are allowed.'];
     }
 
-    // Verify MIME Type
+    // Prevent double extensions (e.g., shell.jpg.php, image.png.php)
+    $nameWithoutExt = pathinfo($originalName, PATHINFO_FILENAME);
+    $dangerous_extensions = ['php', 'phtml', 'tpl', 'js', 'html', 'htm', 'sh', 'bash', 'py', 'pl', 'cgi', 'exe', 'bat', 'cmd'];
+    foreach ($dangerous_extensions as $dangerous) {
+        if (str_ends_with(strtolower($nameWithoutExt), '.' . $dangerous)) {
+            return ['success' => false, 'error' => 'File name contains a dangerous extension pattern. Upload rejected.'];
+        }
+    }
+
+    // Verify MIME Type using finfo
     $finfo = finfo_open(FILEINFO_MIME_TYPE);
     $mime = finfo_file($finfo, $file['tmp_name']);
     finfo_close($finfo);
 
-    $allowed_mimes = ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml', 'text/plain', 'text/html'];
-    // For standard images, require real image mime
-    if (!in_array($mime, ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml'])) {
-        return ['success' => false, 'error' => 'Invalid image MIME type: ' . $mime];
+    $allowed_mimes = ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml'];
+
+    // For standard images, require real image mime type
+    if (!in_array($mime, $allowed_mimes)) {
+        return ['success' => false, 'error' => 'Invalid image MIME type: ' . $mime . ' Upload rejected for security.'];
     }
 
-    // Ensure target directory exists
-    if (!is_dir($target_dir)) {
-        mkdir($target_dir, 0755, true);
+    // Additional check: Read first few bytes and verify it's a valid image
+    $finfoContent = finfo_open(FILEINFO_MIME);
+    $mimeFull = finfo_file($finfoContent, $file['tmp_name']);
+    finfo_close($finfoContent);
+
+    if (strpos($mimeFull, 'image/') === false) {
+        return ['success' => false, 'error' => 'File is not a valid image. Upload rejected for security.'];
     }
 
-    // Secure randomized filename
-    $safe_name = $prefix . bin2hex(random_bytes(8)) . '.' . $ext;
+    // Generate secure filename with random component to prevent overwrites and collisions
+    $safe_name = $prefix . bin2hex(random_bytes(12)) . '.' . $ext;
     $destination = rtrim($target_dir, '/') . '/' . $safe_name;
 
     if (move_uploaded_file($file['tmp_name'], $destination)) {
+        // Ensure file is not executable by setting restrictive permissions
+        chmod($destination, 0644);
+
         // Compute web-accessible path relative to v7
         $web_path = str_replace([dirname(__DIR__) . '/', dirname(__DIR__)], '', $destination);
         $web_path = ltrim($web_path, '/');

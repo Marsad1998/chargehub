@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "skills": {
+    "php-pro": {
+      "source": "Jeffallan/claude-skills",
+      "commit": "bdbd3bb9179a3512b92d2b0ce593b42e4b8fd819",
+      "sourceType": "github",
+      "skillPath": "plugin/skills/php-pro/SKILL.md",
+      "computedHash": "06ef492ddeac207fb6ce54f0d13d17a251a0c2dcc4ec9a846e166a93926b4d1f"
+    }
+  }
+}

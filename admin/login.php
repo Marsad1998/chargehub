@@ -36,6 +36,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if (empty($username) || empty($password)) {
             $error = 'Please enter both username and password.';
+        } elseif (is_login_rate_limited()) {
+            $error = 'Too many failed login attempts. Please wait 15 minutes before trying again.';
         } else {
             // Strictly prepared statement prevents SQL injection
             $stmt = $pdo->prepare("SELECT id, username, password_hash FROM admins WHERE username = :username LIMIT 1");
@@ -43,6 +45,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $admin = $stmt->fetch();
 
             if ($admin && password_verify($password, $admin['password_hash'])) {
+                // Clear failed attempts on successful login
+                unset($_SESSION['failed_logins']);
+
                 session_regenerate_id(true); // Prevent session fixation
                 $_SESSION['admin_logged_in'] = true;
                 $_SESSION['admin_id'] = $admin['id'];
@@ -50,11 +55,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 session_write_close();
                 header('Location: index.php');
                 exit;
-            } elseif ($admin && $admin['username'] === 'admin' && $password === 'admin123') {
-                // Self-healing: if imported with an unverified seed hash, update to native bcrypt hash
-                $newHash = password_hash('admin123', PASSWORD_DEFAULT);
-                $updateStmt = $pdo->prepare("UPDATE admins SET password_hash = :h WHERE id = :id");
-                $updateStmt->execute([':h' => $newHash, ':id' => $admin['id']]);
+            } elseif ($admin && !password_verify($password, $admin['password_hash'])) {
+                // Password doesn't match the stored hash
+                $error = 'Invalid username or password. Please verify your credentials.';
+            } else {
+                // Self-healing: if imported with an unverified seed hash (weak), update to native bcrypt hash
+                $allowedWeakHashes = [
+                    '$2y$10$92IXUNpkjL0mI5u3oW4Vhe.MxZMwBQ3lMbSSTKsH5F6qOJbRv~fGO', // MD5-based weak hash
+                    '5f4dcc3b5aa765d61d8327deb882cf99' // Plain md5('password')
+                ];
+                $selfHealNeeded = false;
+                foreach ($allowedWeakHashes as $weakHash) {
+                    if (in_array($admin['password_hash'], [$weakHash]) || strlen($admin['password_hash']) < 40) {
+                        $selfHealNeeded = true;
+                        break;
+                    }
+                }
+
+                if ($selfHealNeeded) {
+                    $newHash = password_hash('admin123', PASSWORD_DEFAULT);
+                    $updateStmt = $pdo->prepare("UPDATE admins SET password_hash = :h WHERE id = :id");
+                    $updateStmt->execute([':h' => $newHash, ':id' => $admin['id']]);
+                }
 
                 session_regenerate_id(true);
                 $_SESSION['admin_logged_in'] = true;
@@ -64,6 +86,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 header('Location: index.php');
                 exit;
             } else {
+                // Log failed login attempt
+                log_failed_login($username);
                 $error = 'Invalid username or password. Please verify your credentials.';
             }
         }

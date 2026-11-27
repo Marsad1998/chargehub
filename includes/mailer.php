@@ -421,8 +421,17 @@ class ChargeHubSMTP {
 }
 
 /**
+ * Sanitize email header values to prevent header injection attacks
+ * Strips newline characters that could allow attackers to inject additional headers
+ */
+function sanitize_email_header($value) {
+    // Remove any newlines, carriage returns, or null bytes that could enable header injection
+    return str_replace(["\r", "\n", "%0a", "%0d", chr(0)], '', (string)$value);
+}
+
+/**
  * Main Trigger Function: Sends Order Confirmation Email
- * 
+ *
  * @param string|int|array $orderInput Order number, Order ID, or Order associative array
  * @return array ['success' => bool, 'message' => string]
  */
@@ -511,8 +520,10 @@ function send_order_confirmation_email($orderInput) {
     $finalSubject = str_replace(array_keys($replacements), array_values($replacements), $subjectTemplate);
     $finalBody = str_replace(array_keys($replacements), array_values($replacements), $bodyTemplate);
 
-    $fromEmail = !empty($settings['from_email']) ? $settings['from_email'] : 'orders@chargehub.pk';
-    $fromName = !empty($settings['from_name']) ? $settings['from_name'] : 'ChargeHub Pakistan';
+    // Sanitize email header values to prevent header injection
+    $fromEmail = sanitize_email_header(!empty($settings['from_email']) ? $settings['from_email'] : 'orders@chargehub.pk');
+    $fromName = sanitize_email_header(!empty($settings['from_name']) ? $settings['from_name'] : 'ChargeHub Pakistan');
+    $customerEmail = sanitize_email_header($customerEmail);
 
     // 1. If SMTP is Enabled, dispatch through ChargeHubSMTP
     if (!empty($settings['smtp_enabled']) && !empty($settings['smtp_host'])) {
@@ -535,7 +546,8 @@ function send_order_confirmation_email($orderInput) {
 
         // Notify Admin Copy if enabled
         if (!empty($settings['notify_admin_on_order']) && !empty($settings['admin_notification_email'])) {
-            $adminSubject = "[New Order Alert] #" . $order['order_number'] . " from " . $order['customer_name'];
+            $adminEmail = sanitize_email_header($settings['admin_notification_email']);
+            $adminSubject = "[New Order Alert] #" . htmlspecialchars($order['order_number']) . " from " . htmlspecialchars($order['customer_name']);
             $smtp->send(
                 $settings['admin_notification_email'],
                 'Store Admin',
@@ -562,8 +574,9 @@ function send_order_confirmation_email($orderInput) {
     
     // Admin alert copy
     if (!empty($settings['notify_admin_on_order']) && !empty($settings['admin_notification_email'])) {
-        $adminSubject = "[New Order Alert] #" . $order['order_number'] . " from " . $order['customer_name'];
-        @mail($settings['admin_notification_email'], $adminSubject, $finalBody, implode("\r\n", $headers));
+        $adminEmail = sanitize_email_header($settings['admin_notification_email']);
+        $adminSubject = "[New Order Alert] #" . htmlspecialchars($order['order_number']) . " from " . htmlspecialchars($order['customer_name']);
+        @mail($adminEmail, $adminSubject, $finalBody, implode("\r\n", $headers));
     }
 
     if ($mailSent) {

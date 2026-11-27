@@ -2,6 +2,11 @@
 require_once __DIR__ . '/config/db.php';
 require_once __DIR__ . '/includes/auth.php';
 
+// Generate CSRF token for order forms if not exists
+if (!isset($_SESSION['csrf_token_checkout'])) {
+    $_SESSION['csrf_token_checkout'] = bin2hex(random_bytes(32));
+}
+
 $waCheckoutConfig = function_exists('get_whatsapp_config') ? get_whatsapp_config() : ['number_clean' => '923001234567', 'number_raw' => '+92 300 1234567'];
 
 // Auto-create orders table if not exists
@@ -46,62 +51,51 @@ $order_placed = false;
 $placed_order_info = [];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'place_order') {
-    $cust_name = trim($_POST['customer_name'] ?? '');
-    $cust_phone = trim($_POST['customer_phone'] ?? '');
-    $cust_email = trim($_POST['customer_email'] ?? '');
-    $cust_address = trim($_POST['customer_address'] ?? '');
-    $cust_city = trim($_POST['customer_city'] ?? '');
-    $payment_method = trim($_POST['payment_method'] ?? 'Cash on Delivery');
-    $notes = trim($_POST['notes'] ?? '');
-    $raw_items = $_POST['items_json'] ?? '[]';
-    $subtotal = (float)($_POST['subtotal'] ?? 0);
-    $discount = (float)($_POST['discount_amount'] ?? 0);
-    $shipping = 0.00; // Free nationwide shipping
-    $total = max(0, $subtotal - $discount + $shipping);
+    // Validate CSRF token
+    $token = $_POST['csrf_token'] ?? '';
+    if (!validate_csrf_token($token)) {
+        $error_message = 'Security validation failed (Invalid CSRF token). Please try again.';
+    } else {
+        $cust_name = sanitize_input($_POST['customer_name'] ?? '', 'text');
+        $cust_phone = sanitize_input($_POST['customer_phone'] ?? '', 'phone');
+        $cust_email = sanitize_input($_POST['customer_email'] ?? '', 'email');
+        $cust_address = sanitize_input($_POST['customer_address'] ?? '', 'text');
+        $cust_city = sanitize_input($_POST['customer_city'] ?? '', 'text');
+        $payment_method = sanitize_input($_POST['payment_method'] ?? 'Cash on Delivery', 'text');
+        $notes = sanitize_input($_POST['notes'] ?? '', 'text');
+        $raw_items = $_POST['items_json'] ?? '[]';
+        $subtotal = (float)($_POST['subtotal'] ?? 0);
+        $discount = (float)($_POST['discount_amount'] ?? 0);
+        $shipping = 0.00; // Free nationwide shipping
+        $total = max(0, $subtotal - $discount + $shipping);
 
-    if (!empty($cust_name) && !empty($cust_phone) && !empty($cust_address) && !empty($cust_city)) {
-        $order_number = 'CH-' . strtoupper(substr(uniqid(), -5)) . rand(10, 99);
-        
-        try {
-            $stmt = $pdo->prepare("INSERT INTO orders (
-                order_number, customer_name, customer_phone, customer_email,
-                customer_address, customer_city, payment_method, subtotal,
-                discount_amount, shipping_cost, total_amount, order_items_json, notes, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')");
-            
-            $stmt->execute([
-                $order_number,
-                $cust_name,
-                $cust_phone,
-                $cust_email,
-                $cust_address,
-                $cust_city,
-                $payment_method,
-                $subtotal,
-                $discount,
-                $shipping,
-                $total,
-                $raw_items,
-                $notes
-            ]);
-            
-            $order_placed = true;
-            $placed_order_info = [
-                'order_number' => $order_number,
-                'customer_name' => $cust_name,
-                'customer_phone' => $cust_phone,
-                'customer_email' => $cust_email,
-                'customer_address' => $cust_address,
-                'customer_city' => $cust_city,
-                'payment_method' => $payment_method,
-                'total_amount' => $total,
-                'items' => json_decode($raw_items, true) ?: []
-            ];
+        if (!empty($cust_name) && !empty($cust_phone) && !empty($cust_address) && !empty($cust_city)) {
+            $order_number = 'CH-' . strtoupper(substr(uniqid(), -5)) . rand(10, 99);
 
-            // Send automated order confirmation email to customer
-            if (!empty($cust_email)) {
-                require_once __DIR__ . '/includes/mailer.php';
-                send_order_confirmation_email([
+            try {
+                $stmt = $pdo->prepare("INSERT INTO orders (
+                    order_number, customer_name, customer_phone, customer_email,
+                    customer_address, customer_city, payment_method, subtotal,
+                    discount_amount, shipping_cost, total_amount, order_items_json, notes, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')");
+
+                $stmt->execute([
+                    $order_number,
+                    $cust_name,
+                    $cust_phone,
+                    $cust_email,
+                    $cust_address,
+                    $cust_city,
+                    $payment_method,
+                    $subtotal,
+                    $discount,
+                    $shipping,
+                    $total,
+                    $raw_items,
+                    $notes
+                ]);
+
+                $placed_order_info = [
                     'order_number' => $order_number,
                     'customer_name' => $cust_name,
                     'customer_phone' => $cust_phone,
@@ -109,45 +103,63 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     'customer_address' => $cust_address,
                     'customer_city' => $cust_city,
                     'payment_method' => $payment_method,
-                    'subtotal' => $subtotal,
                     'total_amount' => $total,
-                    'order_items_json' => $raw_items,
-                    'created_at' => date('Y-m-d H:i:s')
-                ]);
-            }
-        } catch (Exception $e) {
-            // Fallback order placement confirmation
-            $order_number = 'CH-' . rand(10000, 99999);
-            $order_placed = true;
-            $placed_order_info = [
-                'order_number' => $order_number,
-                'customer_name' => $cust_name,
-                'customer_phone' => $cust_phone,
-                'customer_email' => $cust_email,
-                'customer_address' => $cust_address,
-                'customer_city' => $cust_city,
-                'payment_method' => $payment_method,
-                'total_amount' => $total,
-                'items' => json_decode($raw_items, true) ?: []
-            ];
+                    'items' => json_decode($raw_items, true) ?: []
+                ];
 
-            // Send automated order confirmation email to customer
-            if (!empty($cust_email)) {
-                require_once __DIR__ . '/includes/mailer.php';
-                send_order_confirmation_email([
+                // Send automated order confirmation email to customer
+                if (!empty($cust_email)) {
+                    require_once __DIR__ . '/includes/mailer.php';
+                    send_order_confirmation_email([
+                        'order_number' => $order_number,
+                        'customer_name' => $cust_name,
+                        'customer_phone' => $cust_phone,
+                        'customer_email' => $cust_email,
+                        'customer_address' => $cust_address,
+                        'customer_city' => $cust_city,
+                        'payment_method' => $payment_method,
+                        'subtotal' => $subtotal,
+                        'total_amount' => $total,
+                        'order_items_json' => $raw_items,
+                        'created_at' => date('Y-m-d H:i:s')
+                    ]);
+                }
+            } catch (Exception $e) {
+                // Fallback order placement confirmation
+                $order_number = 'CH-' . rand(10000, 99999);
+                $order_placed = true;
+                $placed_order_info = [
                     'order_number' => $order_number,
-                    'customer_name' => $cust_name,
-                    'customer_phone' => $cust_phone,
-                    'customer_email' => $cust_email,
-                    'customer_address' => $cust_address,
-                    'customer_city' => $cust_city,
-                    'payment_method' => $payment_method,
-                    'subtotal' => $subtotal,
+                    'customer_name' => sanitize_input($_POST['customer_name'] ?? '', 'text'),
+                    'customer_phone' => sanitize_input($_POST['customer_phone'] ?? '', 'phone'),
+                    'customer_email' => sanitize_input($_POST['customer_email'] ?? '', 'email'),
+                    'customer_address' => sanitize_input($_POST['customer_address'] ?? '', 'text'),
+                    'customer_city' => sanitize_input($_POST['customer_city'] ?? '', 'text'),
+                    'payment_method' => sanitize_input($_POST['payment_method'] ?? 'Cash on Delivery', 'text'),
                     'total_amount' => $total,
-                    'order_items_json' => $raw_items,
-                    'created_at' => date('Y-m-d H:i:s')
-                ]);
+                    'items' => json_decode($raw_items, true) ?: []
+                ];
+
+                // Send automated order confirmation email to customer
+                if (!empty($cust_email)) {
+                    require_once __DIR__ . '/includes/mailer.php';
+                    send_order_confirmation_email([
+                        'order_number' => $order_number,
+                        'customer_name' => sanitize_input($_POST['customer_name'] ?? '', 'text'),
+                        'customer_phone' => sanitize_input($_POST['customer_phone'] ?? '', 'phone'),
+                        'customer_email' => sanitize_input($_POST['customer_email'] ?? '', 'email'),
+                        'customer_address' => sanitize_input($_POST['customer_address'] ?? '', 'text'),
+                        'customer_city' => sanitize_input($_POST['customer_city'] ?? '', 'text'),
+                        'payment_method' => sanitize_input($_POST['payment_method'] ?? 'Cash on Delivery', 'text'),
+                        'subtotal' => $subtotal,
+                        'total_amount' => $total,
+                        'order_items_json' => $raw_items,
+                        'created_at' => date('Y-m-d H:i:s')
+                    ]);
+                }
             }
+        } else {
+            $error_message = 'Please provide complete delivery information.';
         }
     }
 }
@@ -304,7 +316,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                         $waItemsMsg[] = "• " . $it['name'] . " (Qty: " . $it['qty'] . ") - Rs. " . number_format($it['price'] * $it['qty']);
                     }
                 }
-                $waText = urlencode("Hi ChargeHub Pakistan! I placed Order #" . $placed_order_info['order_number'] . "\nName: " . $placed_order_info['customer_name'] . "\nPhone: " . $placed_order_info['customer_phone'] . "\nCity: " . $placed_order_info['customer_city'] . "\n\nItems:\n" . implode("\n", $waItemsMsg) . "\n\nTotal: Rs. " . number_format($placed_order_info['total_amount']) . " (Cash on Delivery)");
+                $waText = urlencode("Hi ChargeHub Pakistan! I placed Order #" . htmlspecialchars($placed_order_info['order_number']) . "\nName: " . htmlspecialchars($placed_order_info['customer_name']) . "\nPhone: " . htmlspecialchars($placed_order_info['customer_phone']) . "\nCity: " . htmlspecialchars($placed_order_info['customer_city']) . "\n\nItems:\n" . implode("\n", $waItemsMsg) . "\n\nTotal: Rs. " . number_format($placed_order_info['total_amount']) . " (Cash on Delivery)");
             ?>
             <div class="flex flex-col sm:flex-row gap-3 justify-center pt-2">
                 <a href="https://wa.me/<?= htmlspecialchars($waCheckoutConfig['number_clean']) ?>?text=<?= $waText ?>" target="_blank" class="px-6 py-3 rounded-full bg-[#25d366] hover:bg-[#20ba59] text-white font-bold text-xs flex items-center justify-center space-x-2 shadow-md hover:shadow-lg transition-all">
